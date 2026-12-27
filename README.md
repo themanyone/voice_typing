@@ -1,4 +1,4 @@
-# Voice Typing with whisper.cpp
+# Local Voice Typing with Whisper/Llama
 
 State-of-the-art, private, offline voice typing/real-time voice translation in Linux tty (or WFL sesson on Windows.) with a tiny bash script. Free and Open-Source. No subscription necessary.
 
@@ -56,6 +56,8 @@ These commands are triggered only when spoken by themselves, not mixed in with o
 [voice_client_local](voice_client_local) connects to a [Whisper.cpp](https://github.com/ggerganov/whisper.cpp) server that runs, in the background, on the same machine. The server is configured to start and stop with the app. These client/server setups reduce delays but use a little more resources.
 
 [voice_client](voice_client) is intended to connect to a sever that runs continuously somewhere else on the network. It lacks extra code to start and stop the server.
+
+[caption_client_llama](caption_client_llama) connects to `llama-server` from llama.cpp, or any OpenAI-compatible endpoint that has at least one audio-capable model served-up. LFM3-Omni-2B and Qwen2.5-Omni-7B are good candidates.
 
 [whisper_dictation](https://github.com/themanyone/whisper_dictation.git) is a separate, AI assistant project with a conversational chatbot, AI image generation, and voice-controlled program launchers leveraging the full power of Python.
 

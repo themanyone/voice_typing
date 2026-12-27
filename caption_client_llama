@@ -1,0 +1,154 @@
+#!/bin/bash
+# Copyright (C) 2026 by Henry Kroll III, www.thenerdshow.com
+#
+# This is free software.  You may redistribute it under the terms
+# of the Apache license and the GNU General Public License Version
+# 2 or at your option any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public
+# License along with this program; if not, write to the Free Software
+# Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+#
+# caption_client_llama types voice into the active window using an
+# OpenAI-compatible server with an audio-capable model. The transcription
+# logic is adapted from the llama-server fallback in
+# caption_anything/caption_client.py: probe /v1/models for the first
+# audio model, then send each clip as a base64 input_audio part of an
+# OpenAI-style /v1/chat/completions request.
+
+# llama-server location; override LLAMA_URL or LLAMA_MODEL to customize
+LLAMA_URL="${LLAMA_URL:-http://127.0.0.1:9931}"
+LLAMA_MODEL="${LLAMA_MODEL:-}"
+
+# Whisper.cpp substitute: same job, different engine.
+system_message='You are a speech-to-text engine standing in for whisper.cpp. Transcribe the audio verbatim, exactly as spoken. Output only the transcription: no commentary, no explanation, no translation, and no punctuation that was not spoken. If the audio contains no speech, reply with an empty line.'
+
+# Return the id of the first audio-capable model on the llama-server.
+# Prints nothing when the server is down or has no audio model.
+detect_llama_audio_model() {
+    curl -s --max-time 5 "$LLAMA_URL/v1/models" | jq -r '
+        (.data? // .) as $d
+        | (if ($d | type) == "object" then [$d[]] else $d end)[]
+        | select(
+            (.architecture?.input_modalities? // []) as $ins
+            | ($ins | type) == "array" and ($ins | index("audio")) != null
+          )
+        | (.id? // .name? // empty)' 2>/dev/null | head -n 1
+}
+
+if [ -z "$LLAMA_MODEL" ]; then
+    LLAMA_MODEL=$(detect_llama_audio_model)
+fi
+if [ -z "$LLAMA_MODEL" ]; then
+    echo "No audio-capable model found on llama-server at $LLAMA_URL." >&2
+    echo "Start llama-server with an audio model, or set LLAMA_MODEL and LLAMA_URL." >&2
+    exit 1
+fi
+
+# fifo queue to hold temporary audio file names
+audio_fifo=$(mktemp); rm "$audio_fifo" ; mkfifo "$audio_fifo"
+
+# flag parsing
+use_flow=false
+if [[ "$1" == "-flow" ]]; then
+    use_flow=true
+fi
+
+## create a trap to remove temp files on untimely exit
+cleanup() {
+    rm -f /tmp/tmp.txt "$audio_fifo"
+}
+trap cleanup 0
+
+# function to process audio files from queue
+trans(){
+    while read audio; do
+        # encode the clip and ask the audio model to transcribe it verbatim
+        # (payload goes through files: base64 audio exceeds the argv limit)
+        b64_file=$(mktemp)
+        payload_file=$(mktemp)
+        base64 "$audio" | tr -d '\n' > "$b64_file"
+        jq -n \
+            --arg model "$LLAMA_MODEL" \
+            --arg system "$system_message" \
+            --rawfile data "$b64_file" \
+            '{
+                model: $model,
+                temperature: 0.0,
+                messages: [
+                    {role: "system", content: $system},
+                    {role: "user", content: [
+                        {type: "text", text: "Transcribe this audio verbatim."},
+                        {type: "input_audio", input_audio: {data: $data, format: "wav"}}
+                    ]}
+                ]
+            }' > "$payload_file"
+        rm -f "$b64_file"
+        extracted_text=$(curl -s --max-time 120 -X POST "$LLAMA_URL/v1/chat/completions" \
+            -H "Content-Type: application/json" \
+            --data-binary @"$payload_file" | jq -r '.choices[0].message.content')
+
+        # remove temporary files
+        rm -f "$payload_file" "$audio"
+        # strip whitespace & log text to the terminal
+        extracted_text="${extracted_text//$'\n'/}"
+        extracted_text="${extracted_text## }"
+        echo "${extracted_text}"
+        # Some basic editing commands -s case-insensitive
+        shopt -s nocasematch
+        if [[ "$extracted_text" =~ "New line." ]] || [[ "$extracted_text" =~ "Enter." ]] || [[ "$extracted_text" =~ "Submit." ]]; then
+            ydotool key 28:1 28:0
+        elif [[ "$extracted_text" =~ "New paragraph." ]]; then
+            ydotool key 28:1 28:0 28:1 28:0
+        elif [[ "$extracted_text" =~ "Period." ]] || [[ "$extracted_text" =~ "Full stop." ]]; then
+            ydotool key 14:1 14:0 52:1 52:0 57:1 57:0
+        elif [[ "$extracted_text" =~ "Backspace." ]]; then
+            ydotool key 14:1 14:0
+        elif [[ "$extracted_text" =~ "Undo that." ]] || [[ "$extracted_text" =~ "Scratch that." ]]; then
+            ydotool key 29:1 53:1 53:0 44:1 44:0 29:0
+        elif [[ "$extracted_text" =~ "Shift Enter." ]] || [[ "$extracted_text" =~ "Send it." ]]; then
+            ydotool key 42:1 28:1 28:0 42:0
+        # Thanks for watching! seems to occur frequently in these models
+        elif (( ${#extracted_text} > 3 )) && [[ "$extracted_text" != "you" ]] \
+            && ! [[ "$extracted_text" =~ "Thanks for watching" ]] \
+            && ! [[ "$extracted_text" =~ '[' ]]; then
+            if [ "$use_flow" = true ]; then
+                ydotool type $(llama_edit "$extracted_text")" "
+            else
+                ydotool type "${extracted_text} "
+            fi
+        fi &
+        shopt -u nocasematch
+    done < "$audio_fifo"
+    #cleanup
+    rm -f "$audio_fifo"
+}
+
+# record audio in background
+while true; do
+    # Make temporary files to hold audio
+    tmp=$(mktemp)
+    # Remove it on exit
+    trap 'rm "$tmp" ; exit' INT
+
+    # Listen to the mic.
+    # The `1 0.2 6%` part of this command trims one clip of silence
+    # from the beginning. 6% of max volume is considered silence here.
+    # `1 1.0 8%` stops after a 1.0 second pause in speech.
+    # If recording never stops, increase sound threshold from 8%
+    # to 10% or more. This can happen with poor recording equipment
+    # or noisy environments with heaters and fans going.
+
+    rec -c 1 -r 16000 -t wav "$tmp" silence 1 0.2 6% 1 1.0 8%
+
+    # echo temporary audio file name to transcription queue
+    echo "$tmp"
+done > "$audio_fifo" & #The `&` lets recording run in the background.
+
+# run audio transciption handler
+trans
