@@ -220,22 +220,25 @@ case "$MODE" in
         ;;
 esac
 
-# ── ydotool (defer to install_ydotoold) ──────────────────────────────────────
+# ── ydotool (defer to install_ydotoold.sh) ───────────────────────────────────
 heading "ydotool (virtual keyboard)"
-if cmd_exists ydotool && [ -S /tmp/.ydotool_socket ]; then
-    check 0 "ydotool is already installed and socket present"
+if cmd_exists ydotool && [ -S /tmp/.ydotool_socket ] && [ -w /tmp/.ydotool_socket ]; then
+    check 0 "ydotool is installed and your user can reach the socket"
 else
     echo "  ydotool is needed to type text into the active window."
-    if confirm "Run the ydotool installer (sudo ./install_ydotoold)?"; then
+    echo "  The daemon runs as root for /dev/uinput, and the socket is handed"
+    echo "  to your user with a systemd override — no setuid bit, no input group."
+    if confirm "Run the ydotool installer (sudo ./install_ydotoold.sh)?"; then
         echo "  The installer will handle distro detection, package install,"
-        echo "  systemd service setup, permissions, and a smoke test."
+        echo "  systemd service setup, socket ownership, and a smoke test."
         echo
-        sudo bash "$(dirname "$0")/install_ydotoold"
+        sudo bash "$(dirname "$0")/install_ydotoold.sh"
         echo
-        echo "  Note: You may need to log out and back in for group changes."
+        echo "  Then load the socket variable in this shell:"
+        echo "    source ~/.bashrc"
     else
         echo "  ! Skipping ydotool install. You'll need it to type text."
-        echo "  Re-run: sudo ./install_ydotoold"
+        echo "  Re-run: sudo ./install_ydotoold.sh"
     fi
 fi
 
@@ -349,7 +352,7 @@ elif [ "$MODE" = "voice_client" ]; then
     echo "  Test with: curl -s http://127.0.0.1:7777/inference"
 fi
 echo
-echo "  If ydotool was just installed, log out and back in, then:"
+echo "  Then, in a fresh shell:"
 echo "    source ~/.bashrc"
 echo "    ydotool type 'hello world'"
 echo

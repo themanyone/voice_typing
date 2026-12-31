@@ -1,5 +1,7 @@
 #!/bin/bash
-# Install ydotool/ydotoold across distros, with permission fixes and testing.
+# Install ydotool/ydotoold across distros and hand the daemon socket to the user.
+# The daemon keeps root (it needs /dev/uinput); the client needs no setuid bit
+# and no 'input' group membership.
 # Copyright (C) 2026 by Henry Kroll III, www.thenerdshow.com
 #
 # This is free software.  You may redistribute it under the terms
@@ -40,16 +42,31 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 echo "  ✓ Running as root"
 
+# The desktop user will own the daemon socket. ydotoold itself stays root-only;
+# it needs /dev/uinput, but the client never needs setuid root or the input group.
+if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = "root" ]; then
+    SUDO_USER=$(logname 2>/dev/null || true)
+fi
+if [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = "root" ]; then
+    echo "  ! Could not determine the desktop user (SUDO_USER and logname are empty)."
+    echo "    Re-run as: sudo ./install_ydotoold.sh"
+    exit 1
+fi
+USER_UID=$(id -u "$SUDO_USER")
+USER_GID=$(id -g "$SUDO_USER")
+SOCK_PATH=/tmp/.ydotool_socket
+echo "  ✓ Target user: $SUDO_USER ($USER_UID:$USER_GID)"
+
 # ── early abort (already functional) ─────────────────────────────────────────
 heading "Checking if already functional"
-if command -v ydotool &>/dev/null && [ -S /tmp/.ydotool_socket ]; then
-    if su - "$SUDO_USER" -c "test -S /tmp/.ydotool_socket" 2>/dev/null; then
-        check 0 "ydotool is already installed and running"
-        echo
-        echo "  Nothing to do. If you need to troubleshoot, run:"
-        echo "    sudo journalctl -u ydotoold -b | tail -n 20"
-        exit 0
-    fi
+if command -v ydotool &>/dev/null && [ -S "$SOCK_PATH" ] \
+   && [ "$(stat -c '%u:%g' "$SOCK_PATH")" = "$USER_UID:$USER_GID" ] \
+   && su "$SUDO_USER" -c "XDG_RUNTIME_DIR=/run/user/$USER_UID YDOTOOL_SOCKET=$SOCK_PATH ydotool key 0:0" &>/dev/null; then
+    check 0 "ydotool is installed and $SUDO_USER can reach $SOCK_PATH"
+    echo
+    echo "  Nothing to do. If you need to troubleshoot, run:"
+    echo "    sudo journalctl -u ydotoold -b | tail -n 20"
+    exit 0
 fi
 
 # ── distro detection ─────────────────────────────────────────────────────────
@@ -153,10 +170,35 @@ if [ ! -f "/etc/systemd/system/${YDOTOOL_SVC}.service" ]; then
 fi
 
 if [ -f "/etc/systemd/system/${YDOTOOL_SVC}.service" ]; then
-    systemctl daemon-reload
-    systemctl enable "$YDOTOOL_SVC" 2>/dev/null || true
-    systemctl start "$YDOTOOL_SVC" 2>/dev/null || true
-    sleep 1
+    # A per-user unit cannot open /dev/uinput, so undo a --user enable if one exists.
+    if su "$SUDO_USER" -c "XDG_RUNTIME_DIR=/run/user/$USER_UID systemctl --user is-enabled ydotool.service" &>/dev/null; then
+        su "$SUDO_USER" -c "XDG_RUNTIME_DIR=/run/user/$USER_UID systemctl --user disable --now ydotool.service" || true
+        echo "  ✓ Disabled the --user ydotool.service (the daemon needs root for /dev/uinput)"
+    fi
+
+    # Hand the socket to the desktop user instead of granting the client setuid root.
+    if ydotoold --help 2>&1 | grep -q -- '--socket-own'; then
+        DAEMON_BIN=$(command -v ydotoold)
+        mkdir -p "/etc/systemd/system/${YDOTOOL_SVC}.service.d"
+        cat > "/etc/systemd/system/${YDOTOOL_SVC}.service.d/override.conf" <<EOF
+[Service]
+ExecStart=
+ExecStart=$DAEMON_BIN --socket-path=$SOCK_PATH --socket-own=$USER_UID:$USER_GID --socket-perm=0600
+EOF
+        check 0 "Wrote socket override: $SOCK_PATH owned by $USER_UID:$USER_GID, mode 0600"
+        systemctl daemon-reload
+        systemctl reset-failed "$YDOTOOL_SVC" 2>/dev/null || true
+        systemctl enable "$YDOTOOL_SVC" 2>/dev/null || true
+        systemctl restart "$YDOTOOL_SVC" 2>/dev/null || true
+        sleep 1
+    else
+        echo "  ! This ydotoold build has no --socket-own option; the socket will stay root-owned."
+        systemctl daemon-reload
+        systemctl enable "$YDOTOOL_SVC" 2>/dev/null || true
+        systemctl start "$YDOTOOL_SVC" 2>/dev/null || true
+        sleep 1
+    fi
+
     if systemctl is-active --quiet "$YDOTOOL_SVC"; then
         SVC_OK=0
         check 0 "Service ${YDOTOOL_SVC} is active (running)"
@@ -169,55 +211,63 @@ else
     echo "    You may need to start ydotoold manually"
 fi
 
-# ── permissions ──────────────────────────────────────────────────────────────
-heading "Permissions"
-
-# setuid bit
-chmod +s "$(which ydotool)" 2>/dev/null && \
-    check 0 "setuid bit set on $(which ydotool)" || \
-    check 1 "setuid bit could not be set"
-
-# input group
-GROUP_OK=1
-if getent group input &>/dev/null; then
-    if groups "$SUDO_USER" | grep -q input; then
-        check 0 "User $SUDO_USER is in the 'input' group"
+# ── hardening: no setuid, no input group ─────────────────────────────────────
+heading "Hardening"
+echo "  The client needs neither a setuid bit nor membership in the 'input' group."
+HARDEN_OK=1
+if command -v ydotool &>/dev/null; then
+    YDOTOOL_BIN=$(readlink -f "$(command -v ydotool)")
+    if [ -u "$YDOTOOL_BIN" ]; then
+        chmod 0755 "$YDOTOOL_BIN"
+        check 0 "Removed setuid bit from $YDOTOOL_BIN"
     else
-        usermod -aG input "$SUDO_USER"
-        echo "  ✓ Added $SUDO_USER to the 'input' group (log out & back in)"
+        check 0 "$YDOTOOL_BIN is not setuid"
     fi
-else
-    check 1 "'input' group does not exist on this system"
+    HARDEN_OK=0
+fi
+if getent group input &>/dev/null; then
+    if id -nG "$SUDO_USER" | tr ' ' '\n' | grep -qx input; then
+        if [ "$(id -gn "$SUDO_USER")" = "input" ]; then
+            echo "  ! 'input' is the login group for $SUDO_USER; it cannot be removed here."
+        else
+            gpasswd -d "$SUDO_USER" input && check 0 "Removed $SUDO_USER from the 'input' group"
+        fi
+    else
+        check 0 "$SUDO_USER is not in the 'input' group"
+    fi
 fi
 
-# ── socket link ──────────────────────────────────────────────────────────────
-heading "Socket link"
+# ── socket ownership ─────────────────────────────────────────────────────────
+heading "Socket"
 SOCK_LINK_OK=1
-if [ -S /tmp/.ydotool_socket ]; then
+socket_owned_by_user() {
+    [ -S "$SOCK_PATH" ] && [ "$(stat -c '%u:%g' "$SOCK_PATH")" = "$USER_UID:$USER_GID" ]
+}
+
+if socket_owned_by_user; then
     SOCK_LINK_OK=0
-    check 0 "Socket exists at /tmp/.ydotool_socket"
+    check 0 "$SOCK_PATH is owned by $SUDO_USER (mode 0600)"
 else
-    # Try to find the socket
-    FOUND_SOCK=$(find /run/user /tmp -maxdepth 2 -name "*.ydotool_socket" -type s 2>/dev/null | head -1)
-    if [ -n "$FOUND_SOCK" ]; then
-        ln -sf "$FOUND_SOCK" /tmp/.ydotool_socket
+    # A stale root-owned socket blocks the user; clear it and let the daemon redo it.
+    if [ -e "$SOCK_PATH" ]; then
+        rm -f "$SOCK_PATH"
+        systemctl restart "$YDOTOOL_SVC" 2>/dev/null || true
+        sleep 2
+    fi
+    if socket_owned_by_user; then
         SOCK_LINK_OK=0
-        check 0 "Symlinked $FOUND_SOCK -> /tmp/.ydotool_socket"
+        check 0 "$SOCK_PATH is owned by $SUDO_USER after restart"
     else
-        # If the service is running but socket doesn't exist, the daemon
-        # may not have created it yet; restart and wait
-        if systemctl is-active --quiet "$YDOTOOL_SVC" 2>/dev/null; then
-            echo "  ! Socket not found; restarting service..."
-            systemctl restart "$YDOTOOL_SVC" 2>/dev/null || true
-            sleep 2
-            if [ -S /tmp/.ydotool_socket ]; then
-                SOCK_LINK_OK=0
-                check 0 "Socket created after restart"
-            else
-                check 1 "Socket still not found after restart"
-            fi
+        FOUND_SOCK=$(find /run/user/"$USER_UID" /tmp -maxdepth 2 -name "*.ydotool_socket" -type s 2>/dev/null | head -1)
+        if [ -n "$FOUND_SOCK" ] && [ "$(stat -c '%u:%g' "$FOUND_SOCK")" = "$USER_UID:$USER_GID" ]; then
+            ln -sf "$FOUND_SOCK" "$SOCK_PATH"
+            SOCK_LINK_OK=0
+            check 0 "Symlinked $FOUND_SOCK -> $SOCK_PATH"
         else
-            check 1 "Socket not found — is ydotoold running?"
+            echo "  ✗ $SOCK_PATH is missing, or still owned by root."
+            echo "    Without --socket-own the client gets 'Permission denied'. Check:"
+            echo "      systemctl cat ${YDOTOOL_SVC}.service"
+            echo "      journalctl -u ${YDOTOOL_SVC} -xe --no-pager"
         fi
     fi
 fi
@@ -232,9 +282,9 @@ if [ -n "$SUDO_USER" ]; then
         BASHRC_OK=0
         check 0 "YDOTOOL_SOCKET export found in $BASHRC"
     else
-        su - "$SUDO_USER" -c "echo '' >> \"$BASHRC\""
-        su - "$SUDO_USER" -c "echo '# Ydotool socket path (installed by install_ydotoold)' >> \"$BASHRC\""
-        su - "$SUDO_USER" -c "echo 'export YDOTOOL_SOCKET=/tmp/.ydotool_socket' >> \"$BASHRC\""
+        su "$SUDO_USER" -c "echo '' >> \"$BASHRC\""
+        su "$SUDO_USER" -c "echo '# Ydotool socket path (installed by install_ydotoold.sh)' >> \"$BASHRC\""
+        su "$SUDO_USER" -c "echo 'export YDOTOOL_SOCKET=$SOCK_PATH' >> \"$BASHRC\""
         BASHRC_OK=0
         echo "  ✓ Added YDOTOOL_SOCKET export to $BASHRC"
     fi
@@ -246,27 +296,12 @@ fi
 heading "Smoke test"
 TEST_OK=1
 if command -v ydotool &>/dev/null; then
-    # Run as the original user (not root) so the socket connection works
-    if [ -n "$SUDO_USER" ]; then
-        if su - "$SUDO_USER" -c "YDOTOOL_SOCKET=/tmp/.ydotool_socket ydotool type 'ydotool test OK'" 2>/dev/null; then
-            TEST_OK=0
-            check 0 "ydotool type command executed successfully"
-        else
-            # Try as root
-            if YDOTOOL_SOCKET=/tmp/.ydotool_socket ydotool type 'ydotool test OK' 2>/dev/null; then
-                TEST_OK=0
-                check 0 "ydotool type command executed (as root)"
-            else
-                check 1 "ydotool type test failed — check journalctl"
-            fi
-        fi
+    # Reserved keycode 0 connects to the daemon without typing anything.
+    if su "$SUDO_USER" -c "XDG_RUNTIME_DIR=/run/user/$USER_UID YDOTOOL_SOCKET=$SOCK_PATH ydotool key 0:0" &>/dev/null; then
+        TEST_OK=0
+        check 0 "$SUDO_USER connected to $SOCK_PATH"
     else
-        if YDOTOOL_SOCKET=/tmp/.ydotool_socket ydotool type 'ydotool test OK' 2>/dev/null; then
-            TEST_OK=0
-            check 0 "ydotool type command executed successfully"
-        else
-            check 1 "ydotool type test failed"
-        fi
+        echo "  ✗ Connection test failed — check journalctl -u ${YDOTOOL_SVC}"
     fi
 else
     check 1 "ydotool not installed — cannot test"
@@ -281,15 +316,16 @@ echo "  2. Distro detection      $([ -n "$DISTRO" ] && echo "✓" || echo "✗")
 echo "  3. Package installation  $([ "$INSTALL_OK" -eq 0 ] && echo "✓" || echo "✗")"
 echo "  4. Binary installed      $([ "$BIN_OK" -eq 0 ] && echo "✓" || echo "✗")"
 echo "  5. Systemd service       $([ "$SVC_OK" -eq 0 ] && echo "✓" || echo "✗")"
-echo "  6. Setuid + input group  $([ -u "$(which ydotool 2>/dev/null)" ] && echo "✓" || echo "✗")"
-echo "  7. Socket accessible     $([ "$SOCK_LINK_OK" -eq 0 ] && echo "✓" || echo "✗")"
+echo "  6. No setuid/input group $([ "$HARDEN_OK" -eq 0 ] && echo "✓" || echo "✗")"
+echo "  7. Socket owned by user  $([ "$SOCK_LINK_OK" -eq 0 ] && echo "✓" || echo "✗")"
 echo "  8. Shell config updated  $([ "$BASHRC_OK" -eq 0 ] && echo "✓" || echo "✗")"
 echo "  9. Smoke test passed     $([ "$TEST_OK" -eq 0 ] && echo "✓" || echo "✗")"
 echo
-echo "After installation, log out and back in (or run 'newgrp input')"
-echo "to pick up the group membership, then source your .bashrc:"
+echo "No setuid bit and no 'input' group membership were set."
+if id -nG "$SUDO_USER" | tr ' ' '\n' | grep -qx input; then
+    echo "Log out and back in to drop the 'input' group membership."
+fi
+echo "Then load the socket variable and test:"
 echo "  source ~/.bashrc"
-echo
-echo "Then test with:"
 echo "  ydotool type 'hello world'"
 echo "  ./voice_typing"

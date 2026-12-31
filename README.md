@@ -96,27 +96,29 @@ These are the installation steps, in case the installer misses something.
 
 Most other dependencies are available through the official software update app for each platform.
 
-**Ydotool.** Installation has proven difficult. To keep bug reports seperate, `install.sh` calls `install_ydotoold.sh` to help with systemd service setup, permission fixes, and verification that it works.
+**Ydotool.** Installation has proven difficult. To keep bug reports seperate, `install.sh` calls `install_ydotoold.sh` to help with systemd service setup, socket ownership, and verification that it works.
 
 ```shell
 sudo ./install_ydotoold.sh
 ```
 
-It supports Fedora, Debian/Ubuntu, and Arch, with a source-build fallback and a success checklist at the end. See the script for details.
+It supports Fedora, Debian/Ubuntu, and Arch, with a source-build fallback and a success checklist at the end. The daemon keeps root so it can open `/dev/uinput`, but the socket is handed to your user (`--socket-own`, mode `0600`) so the client never needs root. See the script for details.
 
 There is a tutorial for [building and installing ydotool](https://gabrielstaples.com/ydotool-tutorial). What follows is a brief summary for some systems that already have packages for it.
 
-These are the steps programmed into the installer for now.
-
-Fedora/Centos:
+These are the steps programmed into the installer for now. Fedora/CentOS:
 ```
 dnf -y install sox curl lame ydotool jq
 sudo cp /usr/lib/systemd/system/ydotool.service /etc/systemd/system/
-sudo chmod +x /etc/systemd/system/ydotool.service
+sudo mkdir -p /etc/systemd/system/ydotool.service.d
+sudo tee /etc/systemd/system/ydotool.service.d/socket-own.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=/usr/bin/ydotoold --socket-path=/tmp/.ydotool_socket --socket-own=$(id -u):$(id -g) --socket-perm=0600
+EOF
 sudo systemctl daemon-reload
-sudo systemctl enable ydotool
-sudo systemctl start ydotool
-sudo chmod +s $(which ydotool)
+sudo systemctl enable --now ydotool.service
+echo 'export YDOTOOL_SOCKET=/tmp/.ydotool_socket' >> ~/.bashrc
 ```
 
 The `ydotool` package has instructions in `/usr/share/doc/ydotool/README.md` where they say the man page may not be up to date.
@@ -124,6 +126,16 @@ The `ydotool` package has instructions in `/usr/share/doc/ydotool/README.md` whe
 Debian-based systems:
 ```
 sudo apt install sox curl lame ydotool openai-whisper libsox-fmt-mp3 jq
+sudo cp /lib/systemd/system/ydotoold.service /etc/systemd/system/
+sudo mkdir -p /etc/systemd/system/ydotoold.service.d
+sudo tee /etc/systemd/system/ydotoold.service.d/socket-own.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=/usr/bin/ydotoold --socket-path=/tmp/.ydotool_socket --socket-own=$(id -u):$(id -g) --socket-perm=0600
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now ydotoold.service
+echo 'export YDOTOOL_SOCKET=/tmp/.ydotool_socket' >> ~/.bashrc
 ```
 
 If ydotool is not available, or you need a later version, snwfdhmp commented:
@@ -146,6 +158,10 @@ sudo systemctl start ydotoold.service
 sudo systemctl status ydotoold  # Should show "Active: active (running)"
 journalctl -u ydotoold -b | tail -n 20
 ```
+
+Then apply the same `--socket-own` override to whichever unit you installed, as shown above.
+
+**Do not** add your user to the `input` group or set a setuid bit on the `ydotool` binary. The installer removes both if an older recipe left them behind. See [Troubleshooting](#troubleshooting).
 
 ## Launch client in tray
 
@@ -224,7 +240,7 @@ Adjust mic volume for best results. If recording never stops, mic volume is up t
 ## Troubleshooting
 "failed to connect socket `/tmp/.ydotool_socket': Permission denied" Error
 
-*Previously*, this section copied an internet post showing how to add user to the `input` group & put a `setuid` bit on the executable to run ydotool as a normal user. We *did not* intend for that to look like a recommendation. Please remove the user from the input group with `sudo gpasswd -d <username> input` and restore the executable by reinstalling ydotool or with `chmod 0755 /usr/bin/ydotool`. Being a member of the input group can enable [Claude keylogging](https://daringfireball.net/2026/12/anthropic_claude_spyware) spyware to snoop on your typing.
+*Previously*, this section copied an internet post showing how to add user to the `input` group & put a `setuid` bit on the executable to run ydotool as a normal user. We *did not* intend for that to look like a recommendation. Please remove the user from the input group with `sudo gpasswd -d <username> input` and restore the executable by reinstalling ydotool or with `chmod 0755 /usr/bin/ydotool`. Being a member of the input group can enable [Claude keylogging](https://daringfireball.net/2026/12/anthropic_claude_spyware) spyware to snoop on your typing. And `setuid` binaries have been exploited in the past to gain root access. Re-running `sudo ./install_ydotoold.sh` undoes both and applies the socket override below.
 
 ### View the crash log:
 ```bash

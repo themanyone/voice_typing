@@ -27,8 +27,9 @@ All main scripts use a FIFO-based producer-consumer architecture:
 
 ### Service Management
 The client/server scripts rely on `systemd` user services:
-- `whisper.service`: Manages the `whisper.cpp` server.
-- `llama.service`: Manages the `llama.cpp` server for `llama_edit`.
+- `whisper.service`: Manages the `whisper.cpp` server (user service).
+- `llama.service`: Manages the `llama.cpp` server for `llama_edit` (user service).
+- `ydotool.service` / `ydotoold.service`: Manages the `ydotoold` daemon (system service; runs as root to open `/dev/uinput`). Owned by `install_ydotoold.sh`, which writes a systemd drop-in handing the socket to the desktop user.
 
 ### Text Injection
 Text is injected into the OS using `ydotool`. This requires the `ydotoold` daemon to be running and the `YDOTOOL_SOCKET` environment variable to be correctly set.
@@ -71,11 +72,20 @@ Text is injected into the OS using `ydotool`. This requires the `ydotoold` daemo
 ## Gotchas & Troubleshooting
 
 ### `ydotool` Permissions
-If you encounter `failed to connect socket '/tmp/.ydotool_socket': Permission denied`, ensure:
-1. The user is in the `input` group.
-2. `ydotoold` is running.
-3. `export YDOTOOL_SOCKET=/tmp/.ydotool_socket` is in your `.bashrc`.
-4. You may need `sudo chmod +s $(which ydotool)`.
+`ydotoold` runs as root (it needs `/dev/uinput`), but the socket is owned by the desktop user, so the client never runs as root. `install_ydotoold.sh` writes a systemd drop-in:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/ydotoold --socket-path=/tmp/.ydotool_socket --socket-own=<uid>:<gid> --socket-perm=0600
+```
+
+If you encounter `failed to connect socket '/tmp/.ydotool_socket': Permission denied`:
+1. Confirm the socket owner matches your `id -u:id -g` (`stat -c '%u:%g' /tmp/.ydotool_socket`).
+2. Confirm `ydotoold` is running as a system service, not `--user` (a user unit cannot open `/dev/uinput`).
+3. Confirm `export YDOTOOL_SOCKET=/tmp/.ydotool_socket` is in your `.bashrc`.
+
+Never add the user to the `input` group or `chmod +s` the `ydotool` binary — group membership exposes all input devices to any process the user runs, and setuid root binaries are an escalation risk. The installer strips both if an older recipe left them.
 
 ### Silence Detection
 The `rec` command uses silence detection thresholds. If transcription doesn't start or stops too early:
