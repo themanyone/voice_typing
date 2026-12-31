@@ -142,7 +142,6 @@ sudo systemctl daemon-reload
 sudo systemctl enable ydotoold.service # later changed to ydotool.service
 sudo systemctl start ydotoold.service
 ```
-For quick troubleshooting
 ```
 sudo systemctl status ydotoold  # Should show "Active: active (running)"
 journalctl -u ydotoold -b | tail -n 20
@@ -225,26 +224,52 @@ Adjust mic volume for best results. If recording never stops, mic volume is up t
 ## Troubleshooting
 "failed to connect socket `/tmp/.ydotool_socket': Permission denied" Error
 
-When encountering the error "failed to connect socket `/tmp/.ydotool_socket': Permission denied," it's essential to ensure that the current user has sufficient permissions to access the socket file. Here are some steps to troubleshoot this issue:
+*Previously*, this section copied an internet post showing how to add user to the `input` group & put a `setuid` bit on the executable to run ydotool as a normal user. We *did not* intend for that to look like a recommendation. Please remove the user from the input group with `sudo gpasswd -d <username> input` and restore the executable by reinstalling ydotool or with `chmod 0755 /usr/bin/ydotool`. Being a member of the input group can enable [Claude keylogging](https://daringfireball.net/2026/12/anthropic_claude_spyware) spyware to snoop on your typing.
 
-Check User Permissions and Service Status.
-    Ensure that the user has been added to the "input" group and has the necessary permissions to access the socket file.
-    Verify the status of the ydotool service to ensure it is running as expected.
+### View the crash log:
+```bash
+# If running as a system service (recommended on Fedora):
+journalctl -u ydotool.service -xe --no-pager
 
-Setuid Bit on the Executable.
-    Consider setting the setuid bit on the ydotool executable using the command:
+# If running as a user service:
+journalctl --user -u ydotool.service -xe --no-pager
+```
+See the [systemd troubleshooting guide](https://www.codewithkarani.com/blog/systemd-start-request-repeated-too-quickly-real-fix).
 
-    sudo chmod +s $(which ydotool)
+### Apply the Fedora System Service Fix
+Fedora's official ydotool package ships a system unit (/usr/lib/systemd/system/ydotool.service) because [ydotoold requires root access to open /dev/uinput](https://packages.fedoraproject.org/pkgs/ydotool/ydotool/).
+If you tried enabling it with --user, disable that first with `systemctl --user disable --now ydotool.service`.
 
-This step can help address permission issues when running ydotool as a user.
+### Configure the system service
+A workaround documented by Fedora users on the [ydotool GitHub repository](https://github.com/ReimuNotMoe/ydotool/issues/207).
+1. Check your user ID and group ID (usually 1000 and 1000):
+```bash
+id -u && id -g
+```
 
-Address Already in Use.
-    If encountering the error "failed to bind socket: Address already in use," it may be necessary to delete the socket file from /tmp to resolve the issue.
+2. Create a systemd override for the system service:
+```bash
+sudo systemctl edit ydotool.service
+```
+Add the following lines in the editor (replacing 1000:1000 if your IDs differ):
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/ydotoold --socket-path=/tmp/.ydotool_socket --socket-own="1000:1000" --socket-perm=0600
+```
 
-Linking to the Expected Socket.
-    If ydotool started as a user looks for the socket "/run/user/1000/.ydotool_socket" but the daemon as a systemwide service listens to /tmp/.ydotool_socket, consider creating a link to the expected socket to ensure proper functionality.
+3. Reset the failed state and start the service:
+```bash
+sudo systemctl daemon-reload
+sudo systemctl reset-failed ydotool.service
+sudo systemctl enable --now ydotool.service
+```
 
-Report others issues in the [GitHub issue tracker](https://github.com/themanyone/voice_typing).
+4. Point the ydotool client to the new socket by adding this to your ~/.bashrc (or ~/.zshrc) and reloading your shell: 
+```bash
+echo 'export YDOTOOL_SOCKET=/tmp/.ydotool_socket' >> ~/.bashrc
+source ~/.bashrc
+```
 
 ## Similar Projects
 
